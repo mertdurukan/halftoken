@@ -156,3 +156,23 @@ missing = [r["cost"] for (t, _, a), r in first.items() if a == "slimskills" and 
 kept = [b["cost"] for (t, _, a), b in first.items() if a == "slimskills" and (t, 1, "builder") in first]
 like = change([change100[t] for t in order[67:]])
 print(f"missing {len(missing)} tasks, lean median ${st.median(missing):.3f} against ${st.median(kept):.3f}; if they behaved like the most expensive third: {change(r73 + [1 + like] * len(missing)):+.1%}")
+sympy = [v for t, v in ratios(first).items() if t.startswith("sympy")]
+kept_sympy = [b["cost"] for (t, _, a), b in first.items() if a == "slimskills" and t.startswith("sympy") and (t, 1, "builder") in first]
+print(f"kept SymPy tasks: lean median ${st.median(kept_sympy):.3f}, change {change(sympy):+.1%}; if the missing ones matched them: {change(r73 + [1 + change(sympy)] * len(missing)):+.1%}; "
+      f"kept small-model runs at the 30-minute limit: {sum(r['seconds'] >= 1795 for (_, _, a), r in first.items() if a == 'builder')}")
+print(f"173 total spend {sum(a['cost'] for a, _ in both) / sum(b['cost'] for _, b in both) - 1:+.1%}")
+
+# The ceiling with a free small model
+models = {(r["task"], r["arm"]): r["models"] for r in map(json.loads, open(BENCH / "swe-more-models.ndjson"))}
+print(f"free small model: total {money['builder', big] / money['slimskills', big] - 1:+.1%}, per task {change([m[big]['cost'] / models[t, 'slimskills'][big]['cost'] for (t, a), m in models.items() if a == 'builder']):+.1%}")
+
+# How often a test of n tasks finds a true saving: the 173 ratios, shifted so that their mean is that saving
+rng = random.Random(5)
+logs = [math.log(v) - math.log(1 + change(r173)) for v in r173]
+for saving in (.20, .10, .05):
+    for n in (10, 30, 100, 300):
+        hits = 0
+        for _ in range(4_000):
+            draw = rng.choices(logs, k=n)
+            hits += st.fmean(draw) + math.log(1 - saving) + 1.96 * st.stdev(draw) / math.sqrt(n) < 0
+        print(f"true saving {saving:.0%}, {n} tasks: found in {hits / 4_000:.0%} of tests")
