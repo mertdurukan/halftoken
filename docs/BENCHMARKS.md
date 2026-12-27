@@ -239,6 +239,7 @@ node bench/report.mjs my-runs.ndjson
 |---|---|
 | My own answer style | [screen-style.ndjson](../bench/screen-style.ndjson) |
 | Haiku subagents | [screen-agents.ndjson](../bench/screen-agents.ndjson), [swe-builder.ndjson](../bench/swe-builder.ndjson) |
+| Haiku subagent on 100 tasks from six more projects, 27 December, not counted in the totals above | [swe-more.ndjson](../bench/swe-more.ndjson), [swe-more-rerun.ndjson](../bench/swe-more-rerun.ndjson) (replaces one task run on an overloaded machine), tasks: [more.py](../bench/swe/more.py), result: `python3 bench/swe/compare.py builder slimskills bench/swe-more.ndjson bench/swe-more-rerun.ndjson` |
 | Cheap first attempts, and HalfToken on the same days | [swe-cheap.ndjson](../bench/swe-cheap.ndjson), [swe-control.ndjson](../bench/swe-control.ndjson), result: `node bench/swe/escalate.mjs` |
 | Codex | [screen-codex.ndjson](../bench/screen-codex.ndjson), run with [codex.mjs](../bench/codex.mjs) |
 | Single settings on Django | [screen-django.ndjson](../bench/screen-django.ndjson) |

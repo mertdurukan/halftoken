@@ -64,7 +64,7 @@ def passing(issue, name, venv, fixed, tar):
         run("tar", "x", "-C", folder, input=tar)
         for change in ([issue["patch"]] if fixed else []) + [issue["test_patch"]]:
             run("patch", "-p1", "-s", "-f", cwd=folder, input=change, text=True, stdout=subprocess.DEVNULL)
-        env = {**os.environ, "PATH": f"{CACHE}/{venv}/bin:{os.environ['PATH']}", "PYTHONPATH": folder, "PYTHONWARNINGS": "ignore"}
+        env = {**os.environ, "PATH": f"{CACHE}/{venv}/bin:{os.environ['PATH']}", "PYTHONPATH": folder, "PYTHONWARNINGS": "ignore", "MPLBACKEND": "Agg"}
         files = [file for file in re.findall(r"^diff --git a/(\S+)", issue["test_patch"], re.M) if file.endswith(".py")]
         if name == "django":
             labels = sorted({file[len("tests/"):-3].replace("/", ".") for file in files if not file.endswith("__init__.py")})

@@ -4,3 +4,4 @@ bench/pilot.ndjson
 bench/pilot*.ndjson
 bench/pilot-table.txt
 .DS_Store
+__pycache__/

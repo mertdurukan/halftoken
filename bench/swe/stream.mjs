@@ -1,10 +1,10 @@
-// Usage: node bench/swe/stream.mjs OUT.ndjson --arms stock,slim [--repos django,sympy] [--seeds 1] [--limit 20] [--tasks ID,ID] [--jobs 8] [--shards 1] [--te DIR] [--model claude-sonnet-5-6]
+// Usage: node bench/swe/stream.mjs OUT.ndjson --arms stock,slim [--repos django,sympy] [--seeds 1] [--limit 20] [--tasks ID,ID] [--jobs 8] [--shards 1] [--te DIR] [--model claude-sonnet-5-6] [--set swe-tasks.json] [--minutes 30]
 // The way the TokenEconomizer paper measures: SWE-bench issues of one repository, oldest first, each in its own session in the same folder,
 // so a tool that learns from earlier sessions can use what it learned. High effort unless the setup says otherwise, no web tools, its own model calls are part of its cost.
 // --shards N splits each stream over N folders, for setups that learn nothing between sessions; compare only pass rates there, since every folder starts with a cold cache.
-// Run bench/swe/setup.py first. A second call with the same OUT continues each stream where it stopped. This spends real usage.
+// Run bench/swe/setup.py first, or bench/swe/more.py for six more projects (--set swe-more.json --repos sphinx,pytest,pylint,xarray,seaborn,flask). A second call with the same OUT continues each stream where it stopped. This spends real usage.
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -16,6 +16,7 @@ const { values, positionals: [out] } = parseArgs({
   options: {
     arms: { type: "string", default: "stock" }, repos: { type: "string", default: "django,sympy" }, seeds: { type: "string", default: "1" },
     limit: { type: "string", default: "1000" }, tasks: { type: "string" }, jobs: { type: "string", default: "8" }, shards: { type: "string", default: "1" }, te: { type: "string" }, model: { type: "string", default: "claude-sonnet-5-6" },
+    set: { type: "string", default: "swe-tasks.json" }, minutes: { type: "string", default: "30" },
   },
 });
 const arms = values.arms.split(",");
@@ -23,7 +24,7 @@ if (!out || arms.some((arm) => !ARMS[arm])) throw new Error("see the usage lines
 if (arms.some((arm) => ARMS[arm].te) && !existsSync(join(values.te ?? "", "plugin/.claude-plugin"))) throw new Error("--te must be a clone of microsoft/TokenEconomizer");
 const SHARDS = Number(values.shards);
 if (SHARDS > 1 && arms.some((arm) => ARMS[arm].te)) throw new Error("TokenEconomizer learns from session to session, so its stream cannot be split");
-const TASKS = JSON.parse(readFileSync(join(CACHE, "swe-tasks.json"), "utf8")).filter((task) => task.good && (!values.tasks || values.tasks.split(",").includes(task.id)));
+const TASKS = JSON.parse(readFileSync(join(CACHE, values.set), "utf8")).filter((task) => task.good && (!values.tasks || values.tasks.split(",").includes(task.id)));
 const STATE = join(CACHE, "streams", basename(out, ".ndjson"));
 const raw = join(import.meta.dirname, "../raw", basename(out, ".ndjson"));
 mkdirSync(raw, { recursive: true });
@@ -38,8 +39,15 @@ function checkout(task, dir) {
   for (const name of readdirSync(dir)) if (name !== ".git" && name !== ".claude") rmSync(join(dir, name), { recursive: true });
   const tar = spawnSync("git", ["archive", task.base], { cwd: join(CACHE, task.repo), maxBuffer: 1e9 });
   if (spawnSync("tar", ["x", "-C", dir], { input: tar.stdout }).status !== 0) throw new Error(`${task.id}: checkout failed`);
+  for (const [path, source] of Object.entries(task.generated ?? {})) copyFileSync(join(CACHE, source), join(dir, path));
 }
-const environment = (task, dir) => ({ ...process.env, PATH: `${join(CACHE, task.venv, "bin")}:${process.env.PATH}`, PYTHONPATH: dir, PYTHONWARNINGS: "ignore" });
+const environment = (task, dir) => ({ ...process.env, PATH: `${join(CACHE, task.venv, "bin")}:${process.env.PATH}`, PYTHONPATH: task.tests ? `${join(dir, "src")}:${dir}` : dir, PYTHONWARNINGS: "ignore", MPLBACKEND: "Agg", ...(task.tests && { OMP_NUM_THREADS: "1", OPENBLAS_NUM_THREADS: "1", VECLIB_MAXIMUM_THREADS: "1" }) });
+/** Ends test runs that a finished session left in the background; they would slow down every later session. */
+const sweep = (dir) => {
+  for (const line of spawnSync("ps", ["eww", "-Ao", "pid=,command="], { encoding: "utf8", maxBuffer: 1e9 }).stdout.split("\n")) {
+    if (line.includes(`PYTHONPATH=${join(dir, "src")}:${dir} `)) try { process.kill(Number.parseInt(line, 10)); } catch {}
+  }
+};
 const prompt = (task, dir) => `You are working in the repository checked out at ${dir}.
 
 Resolve the following issue. Modify the SOURCE code so the described behavior is fixed.
@@ -63,22 +71,23 @@ async function judge(task, dir) {
   const diff = git(dir, "diff", "--binary", "HEAD", "--", ".", ":!.claude", ...files.map((file) => `:!${file}`)).stdout;
   if (diff) spawnSync("patch", ["-p1", "-s", "-f"], { cwd: clean, input: diff });
   if (spawnSync("patch", ["-p1", "-s", "-f"], { cwd: clean, input: task.test_patch }).status !== 0) return { accepted: false, why: "hidden tests do not apply" };
-  const tests = files.filter((file) => file.endsWith(".py"));
+  const tests = task.tests ?? files.filter((file) => file.endsWith(".py"));
   const [cwd, args] = task.repo === "django"
     ? [join(clean, "tests"), ["runtests.py", "--parallel=1", "-v2", ...new Set(tests.filter((file) => !file.endsWith("__init__.py")).map((file) => file.slice(6, -3).replaceAll("/", ".")))]]
-    : [clean, ["-m", "pytest", "-q", "-rA", "--tb=no", "-p", "no:cacheprovider", "-W", "ignore", ...tests.filter((file) => file.includes("/tests/"))]];
-  const text = await new Promise((resolve) => execFile("python", args, { cwd, env: environment(task, clean), timeout: 600_000, maxBuffer: 1e9 }, (_, stdout, stderr) => resolve(stdout + "\n" + stderr)));
+    : [clean, ["-m", "pytest", "-q", "-rA", "--tb=no", "-p", "no:cacheprovider", "-W", "ignore", ...tests.filter((file) => task.tests || file.includes("/tests/"))]];
+  const text = await new Promise((resolve) => execFile("python", args, { cwd, env: environment(task, clean), timeout: 1_800_000, maxBuffer: 1e9 }, (error, stdout, stderr) => resolve(error?.killed ? undefined : stdout + "\n" + stderr)));
   rmSync(clean, { recursive: true });
+  if (text === undefined) throw new Error(`${task.id}: the hidden tests did not finish`);
   const passed = new Set(task.repo === "django"
     ? [...text.matchAll(/^(.*) \.\.\. (?:ok|expected failure|skipped.*)$/gm)].map((match) => match[1])
-    : [...text.matchAll(/^PASSED \S+::(\S+)/gm)].map((match) => match[1]));
+    : [...text.matchAll(task.tests ? /^PASSED (\S+)/gm : /^PASSED \S+::(\S+)/gm)].map((match) => match[1]));
   const missing = [...task.f2p, ...task.p2p].filter((name) => !passed.has(name));
   return { accepted: !missing.length, why: missing.length ? `${missing.length} tests, first ${missing[0]}` : undefined };
 }
 
 function claude(cwd, env, args, text) {
   return new Promise((resolve) => {
-    const child = spawn(CLAUDE, args, { cwd, env, timeout: 1_800_000 });
+    const child = spawn(CLAUDE, args, { cwd, env, timeout: Number(values.minutes) * 60_000 });
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (part) => (stdout += part));
     child.stderr.on("data", (part) => (stderr += part));
@@ -116,6 +125,7 @@ async function stream({ arm, repo, seed, shard }) {
     const before = te ? ledger(te).length : 0;
     const { stdout, stderr } = await claude(dir, env, args, prompt(task, dir));
     const seconds = (Date.now() - started) / 1000;
+    if (task.tests) sweep(dir);
     writeFileSync(join(raw, `${name}-${task.id}.jsonl`), stdout);
     const events = stdout.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
     const last = events.findLast((event) => event.type === "result");
@@ -145,4 +155,4 @@ async function stream({ arm, repo, seed, shard }) {
 const ledger = (te) => (existsSync(te) ? readdirSync(te, { recursive: true }).filter((file) => basename(file) === "ledger.jsonl").flatMap((file) => lines(join(te, file))) : []);
 
 const queue = Array.from({ length: Number(values.seeds) }, (_, seed) => values.repos.split(",").flatMap((repo) => arms.flatMap((arm) => Array.from({ length: SHARDS }, (_, shard) => ({ arm, repo, seed: seed + 1, shard }))))).flat();
-await Promise.all(Array.from({ length: Number(values.jobs) }, async () => { while (queue.length) await stream(queue.shift()); }));
+await Promise.all(Array.from({ length: Number(values.jobs) }, async () => { while (queue.length) await stream(queue.shift()).catch((error) => { console.error(error.message); process.exitCode = 1; }); }));
